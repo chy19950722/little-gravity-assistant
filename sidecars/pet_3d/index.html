@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>小重力 · 3D 伴侣</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="/preload.js"></script>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Left Sidebar & Aux Pane Header (hidden in transparent floating mode) -->
+    <header id="paneTopbar" class="topbar">
+      <div class="brand">
+        <span class="status-dot" id="statusDot"></span>
+        <span class="brand-name" id="assistantTitle">小重力 · 3D 伴侣</span>
+      </div>
+      <div class="top-actions">
+        <button id="btnModeCycle" class="icon-btn" title="切换动作心情">✨</button>
+        <button id="btnToggleFloat" class="pill-btn" title="一键开关 Windows 桌面透明悬浮宠">开启桌面宠</button>
+      </div>
+    </header>
+    <div id="sidebarSyncBar" class="sync-strip non-floating-only">
+      <span id="syncStatusText" class="sync-status" role="status">加载状态中…</span>
+      <div class="sync-controls">
+        <label class="sync-scale-wrap" title="同步调整桌面宠大小">
+          <span id="sidebarScaleLabel">36%</span>
+          <input id="sidebarScaleSlider" aria-label="桌面宠大小" type="range" min="0.24" max="1.80" step="0.01" value="0.36" />
+        </label>
+        <button id="btnReconnectFloat" class="mini-sync-btn" type="button" title="重启并用当前 Antigravity 桥接重新偶联桌面宠">🔗 重连新版</button>
+      </div>
+    </div>
+
+    <!-- Floating Hover Micro-Toolbar (only visible on hover in floating mode) -->
+    <div id="floatHoverBar" class="float-hover-bar interactive-zone">
+      <button id="btnFloatDrag" class="micro-pill drag-handle" title="按住拖动桌宠位置">✥</button>
+      <button id="btnFloatMood" class="micro-pill" title="切换心情动作">✨</button>
+      <button id="btnFloatScale" class="micro-pill" title="展开自由缩放滑块 (也可 滚轮 或拖右下角)"><span id="petScaleLabel">36%</span></button>
+      <button id="btnFloatPin" class="micro-pill active" title="置顶开关">📌</button>
+      <button id="btnFloatClose" class="micro-pill danger" title="收起桌宠">✕</button>
+    </div>
+
+    <!-- Free Scale Slider Popover (floating hover mode) -->
+    <div id="petScalePopover" class="scale-popover interactive-zone hidden">
+      <span class="scale-pop-label">自由调大小</span>
+      <input id="petScaleSlider" class="scale-slider" type="range" min="0.24" max="1.80" step="0.01" value="0.36" />
+      <button id="btnScaleReset" class="micro-pill" type="button" title="重置默认大小">重置</button>
+    </div>
+
+    <!-- Pomodoro Focus Countdown Pill (shown with floating controls) -->
+    <div id="pomodoroBadge" class="pomodoro-badge interactive-zone hidden">
+      <span id="pomodoroText">🍅 25:00</span>
+      <button id="btnPomodoroStop" class="mini-link" type="button" title="停止番茄钟">✕</button>
+    </div>
+
+    <!-- Floating / Pane Speech Bubble -->
+    <div id="speechBubble" class="speech-bubble interactive-zone">
+      <span id="speechText">嗨，我是小重力！</span>
+    </div>
+
+    <!-- Floating quick actions -->
+    <div id="floatSideActions" class="float-side-actions interactive-zone">
+      <button class="float-orb-btn" id="btnVoiceFloat" data-action="voice" title="点击开始语音 / 豆包听写">🎤<span>语音</span></button>
+      <button class="float-orb-btn" data-action="clipboard" title="读取剪贴板内容并可存笔记或派单">📋<span>剪贴</span></button>
+      <button class="float-orb-btn" data-action="pomodoro" title="点击启动/切换 25→45→15 分钟专注番茄钟">🍅<span>专注</span></button>
+      <button class="float-orb-btn" data-action="briefing" title="采集桌面 + 笔记生成今日简报">☀️<span>简报</span></button>
+      <button class="float-orb-btn" data-action="notebook" title="归档到本地笔记本并同步 Google Docs / NotebookLM">📓<span>笔记本</span></button>
+    </div>
+
+    <!-- Main 3D Stage -->
+    <main id="stageWrap" class="stage-wrap">
+      <canvas id="petCanvas"></canvas>
+      <img id="petFallbackImg" class="pet-fallback hidden" src="/assets/mascot.jpg" alt="小重力" />
+      <div class="pet-hint" id="petHint">拖动可360°看我 · 点击摸摸头</div>
+    </main>
+
+    <!-- Bottom-Right Corner Free Resize Grip (visible on hover in floating mode) -->
+    <button id="btnFloatResize" class="resize-grip interactive-zone" type="button" title="按住斜向拖拽自由放大缩小">◢</button>
+
+    <!-- Sidebar Plugin Hub (visible in sidebar view so left plugin list is genuinely usable!) -->
+    <section id="sidebarHub" class="sidebar-hub hidden">
+      <div class="sidebar-hub-head">
+        <span class="hub-title">已装插件工作台</span>
+        <input id="pluginSearch" type="search" class="plugin-search" placeholder="筛选插件或技能..." />
+      </div>
+      <div id="pluginList" class="plugin-list">
+        <div class="plugin-empty">正在读取插件列表...</div>
+      </div>
+    </section>
+
+    <!-- Composer & Result Dock (hovered glass capsule in floating mode; normal dock in pane/sidebar) -->
+    <section id="controlDock" class="control-dock interactive-zone">
+      <div class="quick-row non-floating-only">
+        <button class="chip-btn" data-action="briefing">☀️ 简报</button>
+        <button class="chip-btn" data-action="clipboard">📋 剪贴板</button>
+        <button class="chip-btn" data-action="pomodoro">🍅 专注钟</button>
+        <button class="chip-btn" data-action="snapshot">🖥️ 扫桌面</button>
+        <button class="chip-btn" data-action="notebook">📓 传Notebooks</button>
+      </div>
+
+      <div class="composer">
+        <button id="btnTargetToggle" class="target-pill" type="button" title="点击切换发送目标：Antigravity / Codex">
+          <span id="targetIcon">🧭</span>
+          <span id="targetLabel">Antigravity</span>
+        </button>
+        <button id="btnVoiceInline" class="voice-btn" type="button" title="语音输入 / 豆包听写">🎤</button>
+        <input
+          id="cmdInput"
+          type="text"
+          class="cmd-input"
+          placeholder="豆包语音或打字，回车即发..."
+          autocomplete="off"
+        />
+        <label class="auto-send-toggle floating-only-inline" title="语音停顿 1.5 秒自动发送">
+          <input id="chkAutoSend" type="checkbox" checked />
+          <span>自发</span>
+        </label>
+        <button id="btnSend" class="send-btn" type="button">发送</button>
+      </div>
+
+      <div id="resultWrap" class="result-wrap hidden">
+        <div class="result-head">
+          <span id="resultTitle">执行反馈</span>
+          <div class="result-head-actions">
+            <button id="btnSaveNote" class="mini-link" type="button" title="保存到 personal-assistant-memory/notes.md">存笔记</button>
+            <button id="btnUploadNotebook" class="mini-link" data-action="notebook">📓 传笔记</button>
+            <button id="btnOpenNotebookLM" class="mini-link hidden">打开 NotebookLM</button>
+            <button id="btnCopyResult" class="mini-link" type="button">复制</button>
+            <button id="btnHideResult" class="mini-link" type="button">收起</button>
+          </div>
+        </div>
+        <div id="resultBox" class="result-box"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Single classic IIFE bundle (no ES modules, works cleanly in SafeContentFrame & Electron) -->
+  <script src="/pet.bundle.js"></script>
+</body>
+</html>
