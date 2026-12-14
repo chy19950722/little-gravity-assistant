@@ -2,7 +2,7 @@
   "name": "personal-assistant",
   "displayName": "私人助理 · 小重力",
   "description": "以 Antigravity 为指挥官、Codex CLI 为执行者的私人助理插件：包含 Codex 同款紧凑自由拖拽 3D 桌宠「小重力」、插件工作台、Notebooks 同步（本地 + Google Docs/NotebookLM）、专注番茄钟、剪贴板灵感秘书与综合简报。",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "logo": "assets/mascot.jpg",
   "suggestedPrompts": [
     "先帮我做一份今日工作简报，结合桌面动态和我的笔记",

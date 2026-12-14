@@ -38,15 +38,17 @@ let target = initialToken || window.sidecar ? "antigravity" : "codex";
 let speechTimer;
 let modelHit = false, zoneHit = false, dragging = false, listening = false, voiceArmed = false, speechFinalized = false;
 let releaseTimer, interactive, autoTimer, recognition, composing = false;
+let lastSentGuard = null, placeholderTimer, lastVoiceTriggerAt = 0, voiceToggle = false, triggeringVoice = false;
+let voiceEpoch = 0, blurDisarmTimer = null, sendSeq = 0;
 let petScale = 0.36, resizing = false, speakingUntil = 0;
 let scaleTimer = null, scaleRevision = 0;
 // Match the visible model height to the window's 255 px per scale unit.
 // The minimum window still leaves space for controls at the smallest sizes.
 function petHeight(hover) {
   const h = stageWrap.clientHeight, w = stageWrap.clientWidth;
-  if (!isFloatingMode) return Math.min(h - 32, w * 1.32);
-  const desired = 255 * petScale + 92 - 44 * hover;
-  return Math.min(desired, h - 36 - 62 * hover, (w - 82 * hover) * 1.32);
+  if (!isFloatingMode) return Math.max(1, Math.min(h - 32, w * 1.32));
+  const desired = 255 * petScale + 74 - 30 * hover;
+  return Math.max(1, Math.min(desired, h - 54 - 44 * hover, (w - 82 * hover) * 1.32));
 }
 function updateScaleDisplay(scale) {
   $("petScaleLabel").textContent = Math.round(scale * 100) + "%";
@@ -85,12 +87,15 @@ async function apiJson(url, options = {}) {
 
 function syncHover() {
   if (!isFloatingMode) return;
-  const wanted = demoHover || zoneHit || modelHit || dragging || resizing || listening || document.activeElement === cmdInput;
+  const wanted = demoHover || zoneHit || modelHit || dragging || resizing || listening || voiceArmed || (document.hasFocus() && document.activeElement === cmdInput);
   function apply(value) {
     if (interactive === value) return;
     interactive = value;
     document.body.classList.toggle("pet-hovered", value);
-    if (!value) $("petScalePopover").classList.add("hidden");
+    if (!value) {
+      $("petScalePopover").classList.add("hidden");
+      if (!document.hasFocus()) cmdInput.blur();
+    }
     updateScaleDisplay(petScale);
     electron?.setInteractive(value);
   }
@@ -103,11 +108,11 @@ function syncHover() {
   }
 }
 function say(text) {
-  speechText.textContent = speechText.title = text;
+  speechText.textContent = speechText.title = String(text ?? "");
   clearTimeout(speechTimer);
   document.body.classList.add("speech-visible");
   if (!demoHover) speechTimer = setTimeout(() => document.body.classList.remove("speech-visible"), 2600);
-  speakingUntil = performance.now() + Math.min(2600, text.length * 95);
+  speakingUntil = performance.now() + Math.min(2600, speechText.textContent.length * 95);
 }
 let notebookCopy = "";
 function showResult(text) {
@@ -135,13 +140,7 @@ function renderTarget() {
 }
 renderTarget();
 $("btnTargetToggle").onclick = () => {
-  clearTimeout(autoTimer);
-  voiceArmed = false;
-  speechFinalized = false;
-  if (recognition) {
-    const s = recognition;
-    recognition = null; listening = false; s.abort(); syncHover();
-  }
+  disarmVoice();
   target = target === "codex" ? "antigravity" : "codex";
   renderTarget();
 };
@@ -150,7 +149,20 @@ document.querySelectorAll(".interactive-zone").forEach(zone => {
   zone.onmouseleave = () => { zoneHit = false; syncHover(); };
 });
 cmdInput.onfocus = syncHover;
-cmdInput.onblur = () => { voiceArmed = false; syncHover(); };
+function handleVoiceBlur() {
+  clearTimeout(blurDisarmTimer);
+  if (!voiceArmed) return syncHover();
+  const wait = 1500 - (Date.now() - lastVoiceTriggerAt);
+  if (wait <= 0) {
+    disarmVoice({ closeNative: true });
+  } else {
+    blurDisarmTimer = setTimeout(() => {
+      if (voiceArmed && (!document.hasFocus() || document.activeElement !== cmdInput)) disarmVoice({ closeNative: true });
+    }, wait + 60);
+  }
+  syncHover();
+}
+cmdInput.onblur = handleVoiceBlur;
 $("btnFloatScale").onclick = () => $("petScalePopover").classList.toggle("hidden");
 $("petScaleSlider").oninput = e => {
   applyScale(e.target.valueAsNumber);
@@ -184,6 +196,7 @@ document.addEventListener("click", event => {
   if (el && !el.disabled && el.getClientRects().length) pulseButton(el);
 }, true);
 if (isFloatingMode) cmdInput.placeholder = "说点什么…";
+const defaultPlaceholder = cmdInput.placeholder;
 function patPet() {
   bouncePet();
   setMood("happy", 2.6);
@@ -248,7 +261,13 @@ function stopDrag() {
 }
 window.addEventListener("pointerup", stopDrag);
 window.addEventListener("pointercancel", stopDrag);
-window.addEventListener("blur", () => { dragCandidate = null; modelHit = zoneHit = voiceArmed = false; stopDrag(); });
+window.addEventListener("blur", () => {
+  dragCandidate = null;
+  modelHit = zoneHit = false;
+  handleVoiceBlur();
+  stopDrag();
+});
+window.addEventListener("focus", () => { interactive = undefined; syncHover(); });
 const pin = $("btnFloatPin");
 if (isFloatingMode && electron?.getAlwaysOnTop) {
   electron.getAlwaysOnTop().then(on => pin.classList.toggle("active", on)).catch(() => {});
@@ -265,37 +284,139 @@ $("btnFloatClose").onclick = () => {
 };
 syncHover();
 
+function updateClearButton() {
+  $("btnClearInput").classList.toggle("hidden", !cmdInput.value);
+}
+function setComposerText(value) {
+  clearTimeout(autoTimer);
+  lastSentGuard = null;
+  composing = false;
+  cmdInput.value = value;
+  updateClearButton();
+}
+function renderVoice() {
+  for (const button of [$("btnVoiceFloat"), $("btnVoiceInline")]) {
+    button.classList.toggle("listening", voiceArmed);
+    button.setAttribute("aria-pressed", String(voiceArmed));
+  }
+  syncHover();
+}
+function disarmVoice({ closeNative = false } = {}) {
+  clearTimeout(autoTimer);
+  clearTimeout(blurDisarmTimer);
+  ++voiceEpoch;
+  const shouldClose = closeNative && voiceToggle;
+  voiceArmed = voiceToggle = speechFinalized = false;
+  if (recognition) {
+    const session = recognition;
+    recognition = null;
+    listening = false;
+    session.abort();
+  }
+  if (shouldClose && electron?.triggerDoubaoVoice) electron.triggerDoubaoVoice("close").catch(() => {});
+  renderVoice();
+}
+function clearComposer() {
+  ++sendSeq;
+  disarmVoice({ closeNative: true });
+  setComposerText("");
+  clearTimeout(placeholderTimer);
+  cmdInput.placeholder = defaultPlaceholder;
+  cmdInput.focus();
+  setMood("idle");
+}
+$("btnClearInput").onclick = clearComposer;
+document.querySelectorAll(".composer button, [data-action='compact'], #btnVoiceFloat").forEach(button => {
+  button.onmousedown = e => e.preventDefault();
+});
+
 function scheduleSend() {
   clearTimeout(autoTimer);
-  // Only auto-send on pause in floating mode when voice input was explicitly armed!
+  updateClearButton();
+  // Only auto-send on pause in floating mode when voice input was explicitly armed and focused!
   if (isFloatingMode && voiceArmed && !composing && $("chkAutoSend").checked && cmdInput.value.trim()) {
     autoTimer = setTimeout(() => {
-      if (isFloatingMode && voiceArmed && $("chkAutoSend").checked && !composing) sendCommand();
-    }, 1450);
+      if (isFloatingMode && voiceArmed && $("chkAutoSend").checked && !composing && document.hasFocus() && document.activeElement === cmdInput) sendCommand();
+    }, 1500);
   }
 }
-cmdInput.oninput = scheduleSend;
-cmdInput.oncompositionstart = () => { composing = true; clearTimeout(autoTimer); };
-cmdInput.oncompositionend = () => { composing = false; scheduleSend(); };
+$("chkAutoSend").onchange = scheduleSend;
+function handleComposerInput(event) {
+  // A TSF commit can be replayed after we clear the input. A fresh edit ends the guard.
+  const text = cmdInput.value.trim();
+  const sent = lastSentGuard?.text;
+  if (sent && !composing && Date.now() - lastSentGuard.at < 450 &&
+      !/paste|drop/i.test(event.inputType || "")) {
+    if (sent.endsWith(text) || /^[，。！？、,.!?\s]+$/.test(text)) {
+      cmdInput.value = "";
+      updateClearButton();
+    } else if (text.startsWith(sent)) {
+      const rest = text.slice(sent.length).replace(/^[，。！？、,.!?\s]+/, "");
+      cmdInput.value = rest;
+      updateClearButton();
+      if (!rest) lastSentGuard = null;
+    } else if (text) {
+      lastSentGuard = null;
+    }
+  } else if (text) {
+    lastSentGuard = null;
+  }
+  scheduleSend();
+}
+cmdInput.oninput = handleComposerInput;
+cmdInput.addEventListener("compositionstart", () => {
+  lastSentGuard = null;
+  composing = true;
+  clearTimeout(autoTimer);
+});
+cmdInput.addEventListener("compositionend", event => {
+  composing = false;
+  handleComposerInput(event);
+});
 cmdInput.onkeydown = e => {
+  if (e.key === "Escape") { e.preventDefault(); clearComposer(); return; }
+  if (e.key?.length === 1 || e.key === "Process") lastSentGuard = null;
   if (e.key === "Enter" && !e.isComposing && !composing) { e.preventDefault(); sendCommand(); }
 };
-function voice() {
+async function voice() {
   if (electron) {
+    if (triggeringVoice) return;
+    const opening = !voiceArmed;
+    const trigger = opening || voiceToggle;
+    const myEpoch = ++voiceEpoch;
     clearTimeout(autoTimer);
-    voiceArmed = !voiceArmed;
-    speechFinalized = false;
+    clearTimeout(blurDisarmTimer);
+    voiceArmed = opening;
+    lastVoiceTriggerAt = Date.now();
     electron.focusWindow();
     cmdInput.focus();
-    setMood(voiceArmed ? "listen" : "idle");
-    say(voiceArmed ? "已就绪：直接用豆包语音输入，停顿1.5秒自动发送~" : "语音输入已关闭。");
+    renderVoice();
+    setMood(opening ? "listen" : "idle");
+    triggeringVoice = true;
+    try {
+      const result = trigger && await electron.triggerDoubaoVoice?.(opening ? "open" : "close");
+      if (myEpoch !== voiceEpoch || opening !== voiceArmed) {
+        if (opening && result?.ok && result.toggle) electron.triggerDoubaoVoice?.("close").catch(() => {});
+        return;
+      }
+      voiceToggle = opening && Boolean(result?.ok && result.toggle);
+      if (!opening) return say(result?.ok === false ? "已停止自发，请手动关闭豆包。" : "已停止语音输入。");
+      const hint = $("chkAutoSend").checked ? "停顿1.5秒自动发送" : "按回车发送";
+      say(result?.ok && result.label ? "🎤 已发送" + result.label + "，请说话，" + hint : "请手动开启豆包听写，" + hint);
+    } catch {
+      say(opening ? "快捷键发送失败，请手动开启豆包听写。" : "请手动关闭豆包听写。");
+    } finally {
+      triggeringVoice = false;
+    }
     return;
   }
+  if (recognition) { recognition.stop(); return; }
+  if (voiceArmed) { disarmVoice(); setMood("idle"); return; }
   voiceArmed = true;
+  renderVoice();
   speechFinalized = false;
   cmdInput.focus();
   setMood("listen");
-  if (recognition) { recognition.stop(); return; }
   const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
   say("我在听，也可以用豆包输入法听写。");
   if (!Speech) return;
@@ -307,10 +428,7 @@ function voice() {
     const session = recognition;
     function stopStalled() {
       if (session !== recognition) return;
-      recognition = null;
-      listening = false;
-      session.abort();
-      syncHover();
+      disarmVoice();
     }
     let stallTimer = setTimeout(stopStalled, 8000);
     session.onresult = e => {
@@ -318,6 +436,7 @@ function voice() {
       clearTimeout(stallTimer);
       stallTimer = setTimeout(stopStalled, 8000);
       cmdInput.value = prefix + Array.from(e.results, r => r[0].transcript).join("");
+      updateClearButton();
       const last = e.results[e.results.length - 1];
       if (last && last.isFinal) {
         speechFinalized = true;
@@ -337,31 +456,35 @@ function voice() {
       if (session !== recognition) return;
       listening = false; recognition = null; syncHover();
       if (speechFinalized) scheduleSend();
+      if (!speechFinalized || !isFloatingMode || !$("chkAutoSend").checked) disarmVoice();
     };
     session.start(); listening = true; syncHover();
   } catch { recognition = null; say("可在输入框中继续用豆包听写。"); }
 }
-document.querySelectorAll("[data-action='voice'], #btnVoiceInline, #btnVoiceFloat").forEach(b => {
-  // Keep input focus so clicking the microphone again can disarm dictation.
-  if (electron) b.onmousedown = e => e.preventDefault();
-  b.onclick = voice;
-});
+$("btnVoiceFloat").onclick = $("btnVoiceInline").onclick = voice;
+if (electron?.getVoiceConfig) {
+  // Prepare the native worker on first interaction, off the click path.
+  document.addEventListener("pointerover", () => electron.getVoiceConfig().catch(() => {}), { once: true });
+}
 async function sendCommand(explicitPrompt = null) {
-  clearTimeout(autoTimer);
   const usingExplicit = typeof explicitPrompt === "string";
-  const prompt = (usingExplicit ? explicitPrompt : cmdInput.value).trim();
+  const rawInput = usingExplicit ? explicitPrompt : cmdInput.value;
+  const prompt = rawInput.trim();
   if (!prompt || btnSend.disabled || (!usingExplicit && composing)) return;
-  voiceArmed = false;
-  speechFinalized = false;
-  if (recognition) {
-    const session = recognition;
-    recognition = null; listening = false; session.abort(); syncHover();
+  const mySeq = ++sendSeq;
+  const destination = target, label = $("targetLabel").textContent;
+  if (!usingExplicit) {
+    setComposerText("");
+    lastSentGuard = { text: prompt, at: Date.now() };
+    const guard = lastSentGuard;
+    setTimeout(() => { if (lastSentGuard === guard) lastSentGuard = null; }, 520);
   }
+  disarmVoice({ closeNative: true });
   btnSend.disabled = true;
   setMood("work");
   try {
     let reply;
-    if (target === "antigravity" && window.sidecar?.agent?.sendMessage) {
+    if (destination === "antigravity" && window.sidecar?.agent?.sendMessage) {
       try {
         await window.sidecar.agent.sendMessage(prompt);
         reply = "已发送，请在 Antigravity 主对话查看回复。";
@@ -371,16 +494,27 @@ async function sendCommand(explicitPrompt = null) {
       }
     } else {
       const hasTok = Boolean(await resolveToken());
-      if (target === "antigravity" && !hasTok && !window.sidecar) throw Error("未连接 Antigravity，可点击目标按钮切换到 Codex。");
-      showResult("正在发送给 " + $("targetLabel").textContent + "…");
-      const data = await apiJson("/api/" + target, { method: "POST", body: JSON.stringify({ prompt, sandbox: "workspace-write" }) });
+      if (destination === "antigravity" && !hasTok && !window.sidecar) throw Error("未连接 Antigravity，可点击目标按钮切换到 Codex。");
+      showResult("正在发送给 " + label + "…");
+      const data = await apiJson("/api/" + destination, { method: "POST", body: JSON.stringify({ prompt, sandbox: "workspace-write" }) });
       reply = data.reply || "指令已送达。";
     }
-    showResult(reply); say("收到反馈啦。"); setMood("happy", 2.5); spawnParticlesFn();
-    if (!usingExplicit && cmdInput.value.trim() === prompt) cmdInput.value = "";
-  } catch (err) { showResult(err.message); setMood("idle"); }
-  finally {
+    showResult(reply);
+    say("✓ 已发给 " + label + "：" + prompt.slice(0, 42));
+    if (!usingExplicit) {
+      clearTimeout(placeholderTimer);
+      cmdInput.placeholder = "✓ 已发送，可继续输入...";
+      placeholderTimer = setTimeout(() => { cmdInput.placeholder = defaultPlaceholder; }, 1800);
+    }
+    setMood("happy", 2.5);
+    spawnParticlesFn();
+  } catch (err) {
+    if (!usingExplicit && sendSeq === mySeq && !cmdInput.value.trim()) setComposerText(rawInput);
+    showResult(err.message);
+    setMood("idle");
+  } finally {
     btnSend.disabled = false;
+    refreshContext();
   }
 }
 btnSend.onclick = () => sendCommand();
@@ -404,6 +538,13 @@ async function loadPlugins() {
         if (p.version) append(top, "span", "plugin-version", `v${p.version}`);
         const badgeText = p.skillsCount > 0 ? p.skillsCount + " 项技能" : p.sidecars?.length ? "UI 面板" : "规则扩展";
         append(top, "span", "plugin-badge", badgeText);
+        if (p.id === "personal-assistant") {
+          const control = $("chkHubFloatSwitch").parentElement.cloneNode(true);
+          const input = control.querySelector("input");
+          input.id = "chkCardFloatSwitch";
+          control.querySelector(".pet-switch-text").textContent = "桌面宠开关";
+          top.append(control);
+        }
         append(card, "div", "plugin-desc", p.description);
         const actions = append(card, "div", "plugin-actions", "");
         for (const entry of p.suggestedPrompts) {
@@ -411,8 +552,7 @@ async function loadPlugins() {
           if (!prompt) continue;
           const pair = append(actions, "div", "plugin-prompt-pair", "");
           append(pair, "button", "plugin-prompt-btn", entry.title || prompt).onclick = () => {
-            clearTimeout(autoTimer);
-            cmdInput.value = prompt;
+            setComposerText(prompt);
             cmdInput.focus();
             btnSend.animate([{ boxShadow: "0 0 0 3px #edbb68" }, { boxShadow: "none" }], 1200);
           };
@@ -426,6 +566,7 @@ async function loadPlugins() {
         }
       }
       if (!list.childElementCount) list.textContent = "没有匹配的插件。";
+      renderFloatingControls(floatingRunning, btnToggleFloat.disabled);
     }
     search.oninput = render; render();
   } catch (err) { list.textContent = err.message; showResult(err.message); }
@@ -484,10 +625,107 @@ function setMood(nextMood, duration = 0) {
 // =========================================================
 // Bind ALL UI Controls FIRST (never blocked by 3D init)
 // =========================================================
+const compactButtons = document.querySelectorAll("[data-action='compact']");
+const contextPrefs = {
+  autoCompactEnabled: [$("chkAutoCompact"), $("chkFloatAutoCompact")],
+  doubaoTriggerMode: [$("selVoiceHotkey"), $("selDoubaoModeFloat")],
+  autoLaunchWithSidecar: [$("chkAutoLaunchPet")],
+};
+$("selDoubaoModeFloat").replaceChildren(...Array.from($("selVoiceHotkey").options, option => option.cloneNode(true)));
+
+let contextRevision = 0, lastCompactAt = null;
+const pendingPrefs = new Set();
+function renderContext(data) {
+  const percent = data?.percent;
+  const meter = Number.isFinite(percent) ? percent + "%" : "--%";
+  const detail = Number.isFinite(percent)
+    ? [data.model, data.usedTokens.toLocaleString() + " / " + data.limitTokens.toLocaleString() + " tokens"].filter(Boolean).join(" · ")
+    : "暂无对话用量数据";
+  for (const badge of [$("floatCtxPct"), $("ctxPctInline"), $("sidebarCtxBadge")]) {
+    badge.textContent = (badge.id === "sidebarCtxBadge" ? "📊 上下文: " : "") + meter;
+    badge.classList.toggle("ctx-warm", percent >= 45 && percent < 75);
+    badge.classList.toggle("ctx-high", percent >= 75);
+    badge.title = detail;
+  }
+  const threshold = data?.autoCompactThreshold ?? 50;
+  const auto = !data?.hasAntigravityBridge ? "自动压缩需连接 Antigravity"
+    : data.autoCompactEnabled ? "达" + threshold + "%自动压缩" : "自动压缩已关闭";
+  $("btnFloatCompact").title = "上下文压缩（当前 " + meter + " · " + auto + "）";
+  if (!data) return;
+  $("autoCompactText").textContent = threshold + "%自动压缩";
+  $("floatAutoCompactText").textContent = "≥" + threshold + "%自压缩";
+  for (const control of contextPrefs.autoCompactEnabled) control.parentElement.title = auto;
+  for (const [key, controls] of Object.entries(contextPrefs)) {
+    if (pendingPrefs.has(key)) continue;
+    for (const control of controls) {
+      if (control.type === "checkbox") control.checked = data[key];
+      else control.value = data[key];
+    }
+  }
+  const at = data.lastAutoCompactAt;
+  if (at && at !== lastCompactAt && data.lastCompactSource === "auto" && Date.now() - at < 90000) {
+    if (data.lastCompactDispatched) {
+      say("🎉 自动压缩请求已提交，交接记录已保存！");
+      spawnParticlesFn();
+    } else {
+      say("已自动保存交接记录，请手动输入 /compact。");
+    }
+  }
+  lastCompactAt = at;
+}
+
+async function refreshContext() {
+  if (document.hidden) return;
+  const revision = ++contextRevision;
+  try {
+    const data = await apiJson("/api/context-status", { cache: "no-store" });
+    if (revision === contextRevision) renderContext(data);
+  } catch {
+    if (revision === contextRevision) renderContext(null);
+  }
+}
+
+for (const [key, controls] of Object.entries(contextPrefs)) {
+  for (const control of controls) control.onchange = async () => {
+    const value = control.type === "checkbox" ? control.checked : control.value;
+    pendingPrefs.add(key);
+    for (const el of controls) el.disabled = true;
+    try {
+      await apiJson("/api/pet-prefs", { method: "POST", body: JSON.stringify({ [key]: value }) });
+    } catch (err) {
+      say("保存失败：" + err.message);
+    } finally {
+      pendingPrefs.delete(key);
+      for (const el of controls) el.disabled = false;
+      refreshContext();
+    }
+  };
+}
+
+async function compactContext() {
+  for (const button of compactButtons) button.disabled = true;
+  try {
+    const result = await apiJson("/api/compact-context", { method: "POST", body: "{}" });
+    showResult(result.message + "\n" + result.checkpointPath);
+    say(result.dispatched ? "已保存交接记录并请求压缩。" : "已保存交接记录，请手动输入 /compact。");
+  } catch (err) {
+    showResult(err.message);
+    say(err.message);
+  } finally {
+    for (const button of compactButtons) button.disabled = false;
+    refreshContext();
+  }
+}
+
+document.addEventListener("visibilitychange", refreshContext);
+setInterval(refreshContext, 12000);
+refreshContext();
+
 let busyAction = false;
 document.querySelectorAll("[data-action]:not([data-action=voice])").forEach((btn) => {
   btn.addEventListener("click", async () => {
     const action = btn.dataset.action;
+    if (action === "compact") return compactContext();
     if (action === "pomodoro") return cycleFocus();
     if (busyAction && ["notebook", "snapshot", "clipboard", "briefing"].includes(action)) return;
     if (action === "notebook") {
@@ -525,9 +763,8 @@ document.querySelectorAll("[data-action]:not([data-action=voice])").forEach((btn
           showResult(data.text);
           if (data.sensitive) return say("剪贴板中有疑似敏感信息。");
           if (!cmdInput.value) {
-            clearTimeout(autoTimer);
-            voiceArmed = false;
-            cmdInput.value = data.text.slice(0, 600);
+            disarmVoice();
+            setComposerText(data.text.slice(0, 600));
           }
           say("可点击「存笔记」，或发给 Antigravity / Codex。");
         } else showResult(data.message || "剪贴板没有文本。");
@@ -589,6 +826,17 @@ const syncStatus = $("syncStatusText");
 let sliderActive = false;
 let savingScale = false;
 let statusRevision = 0;
+let floatingRunning = false;
+
+function renderFloatingControls(running, busy = false) {
+  btnToggleFloat.disabled = btnReconnectFloat.disabled = busy;
+  btnToggleFloat.classList.toggle("active", running);
+  btnToggleFloat.textContent = running ? "关闭桌面宠" : "开启桌面宠";
+  for (const input of document.querySelectorAll(".pet-switch input")) {
+    input.checked = running;
+    input.disabled = busy;
+  }
+}
 
 function showSidebarScale(value) {
   sidebarSlider.value = String(value);
@@ -604,8 +852,8 @@ async function refreshFloatingButton() {
     const data = await apiJson("/api/pet-status", { method: "GET", cache: "no-store" });
     if (revision !== statusRevision) return;
     const running = Boolean(data.running);
-    btnToggleFloat.classList.toggle("active", running);
-    btnToggleFloat.textContent = running ? "关闭桌面宠" : "开启桌面宠";
+    floatingRunning = running;
+    renderFloatingControls(running);
     const version = data.pluginVersion ? `v${data.pluginVersion} · ` : "";
     const state = !running ? "桌宠未启动"
       : !data.hasBridge || !data.hasAntigravityBridge ? "独立模式"
@@ -620,14 +868,18 @@ async function refreshFloatingButton() {
 }
 
 async function changeFloating(action) {
+  if (btnToggleFloat.disabled) return;
   ++statusRevision;
-  btnToggleFloat.disabled = btnReconnectFloat.disabled = true;
+  const nextRunning = action === "restart" || (action === "toggle" ? !floatingRunning : action === "start");
+  floatingRunning = nextRunning;
+  renderFloatingControls(nextRunning, true);
   try {
     const data = await apiJson("/api/toggle-floating", {
       method: "POST",
       body: JSON.stringify({ action }),
     });
-    if (data.running) {
+    floatingRunning = Boolean(data.running);
+    if (floatingRunning) {
       setMood("happy", 2.5);
       spawnParticlesFn();
     }
@@ -638,12 +890,15 @@ async function changeFloating(action) {
     showResult(`切换失败: ${err.message}`);
     say(`操作失败: ${err.message}`);
   } finally {
-    btnToggleFloat.disabled = btnReconnectFloat.disabled = false;
+    renderFloatingControls(floatingRunning);
     refreshFloatingButton();
   }
 }
 
 if (!isFloatingMode) {
+  document.addEventListener("change", event => {
+    if (event.target.matches(".pet-switch input")) changeFloating(event.target.checked ? "start" : "stop");
+  });
   btnToggleFloat.onclick = () => changeFloating("toggle");
   btnReconnectFloat.onclick = () => changeFloating("restart");
   sidebarSlider.onpointerdown = event => {
@@ -813,33 +1068,32 @@ function init3DScene() {
   ],0,.83);
   paint(jacket.geometry,(_,y)=>tint(0x93cff0,(y+.14)*2.7,0x568ab6));
   lathe(body,cream,[[0,-.063],[.34,-.063],[.4,-.054],[.411,-.02],[.401,.033],[.34,.05],[0,.05]],-.548,.83,54);
-  const pocket = new THREE.Shape();
-  pocket.moveTo(-.193,-.254);
-  pocket.quadraticCurveTo(0,-.273,.193,-.254);
-  for (const s of [1,-1]) {
-    if (s===1) {
-      pocket.bezierCurveTo(.211,-.318,.25,-.354,.302,-.381);
-      pocket.quadraticCurveTo(.313,-.518,.25,-.523);
-      pocket.quadraticCurveTo(0,-.551,-.25,-.523);
-    } else {
-      pocket.quadraticCurveTo(-.313,-.518,-.302,-.381);
-      pocket.bezierCurveTo(-.25,-.354,-.211,-.318,-.193,-.254);
-    }
-  }
-  // Subdivide the front across its width to follow the belly without flat chords.
-  const pouchGeo = new THREE.ExtrudeGeometry(pocket,{depth:.02,bevelSize:.012,bevelThickness:.012,bevelSegments:3});
+  // Sample the curved pocket across the belly, including the folded side openings.
+  const pouchGeo = new THREE.PlaneGeometry(2,2,36,24);
   const pouchPos = pouchGeo.attributes.position;
-  const pocketZ = (x,y) => .394-.94*x*x-.14*(y+.48);
+  function pouchPoint(u,v) {
+    const waist = Math.max(0,1-2*v);
+    const bottom = Math.max(0,5*v-4);
+    const x = u*(.302-.109*sqrt(waist)-.052*bottom**3);
+    const y = -.254-.269*v-(.013+.009*v)*(1-u*u);
+    const radius = .402+.036*sin(v*PI*.58);
+    const z = .83*sqrt(radius*radius-x*x)+.009+.033*(1-u**6)*sin(PI*v)**.4;
+    return [x,y,z];
+  }
   for (let i=0;i<pouchPos.count;i++) {
-    const x=pouchPos.getX(i), y=pouchPos.getY(i);
-    pouchPos.setZ(i,pouchPos.getZ(i)+pocketZ(x,y));
+    pouchPos.setXYZ(i,...pouchPoint(pouchPos.getX(i),(1-pouchPos.getY(i))*.5));
   }
   pouchGeo.computeVertexNormals();
   mesh(body,pouchGeo,cream);
-  badge(body,0,-.392,.422,.79);
+  badge(body,0,-.392,.397,.79);
   const legs=[];
+  const piping = vinyl(0xf8deb9);
   for (const s of [-1,1]) {
-    thread(body,vinyl(0xe7c9a8),[[s*.187,-.274,.357],[s*.223,-.343,.341],[s*.29,-.393,.328]],.006);
+    const edge=Array.from({length:25},(_,i)=>pouchPoint(s,i/24));
+    thread(body,piping,edge,.009);
+    for (const v of [0,1]) {
+      thread(body,cream,Array.from({length:19},(_,i)=>pouchPoint(s*i/18,v)),.009);
+    }
     oval(body,shade,s*.114,.132,.316,.037,.039,.027);
     thread(body,cream,[[s*.114,.132,.335],[s*.124,.019,.342],[s*.133,-.143,.355],[s*.129,-.198,.357]],.016);
     oval(body,cream,s*.133,-.152,.358,.03,.028,.029);
@@ -1141,10 +1395,11 @@ function init3DScene() {
   new ResizeObserver(resizeRenderer).observe(stageWrap);
   resizeRenderer();
 
-  let lost=false, lastRender=0, t=0;
+  let lost=false, frame=0, lastRender=0, t=0;
   canvas.addEventListener("webglcontextlost",e=>{
     e.preventDefault();
     lost=true;
+    cancelAnimationFrame(frame);
     setFallback(true);
   });
   // Three's context-restored handler runs first and recreates its GL resources.
@@ -1152,11 +1407,12 @@ function init3DScene() {
     resizeRenderer();
     lost=false;
     setFallback(false);
+    frame=requestAnimationFrame(animate);
   });
 
   function animate(now) {
-    requestAnimationFrame(animate);
     if(lost) return;
+    frame=requestAnimationFrame(animate);
     const talking=now<speakingUntil;
     if(isFloatingMode && !interactive && !dragging && !resizing && mood==="idle" &&
        !particles.length && !talking && now-lastRender<32) return;
@@ -1165,7 +1421,7 @@ function init3DScene() {
     t+=dt;
     if(moodTimer>0 && (moodTimer-=dt)<=0) setMood("idle");
     const happy=mood==="happy", work=mood==="work", listen=mood==="listen";
-    const looking=curious || demoHover;
+    const looking=demoHover || (curious && (!isFloatingMode || interactive));
     if(looking && !wasCurious) earTime=0;
     wasCurious=looking;
     earTime+=dt;
@@ -1174,7 +1430,7 @@ function init3DScene() {
     carried=damp(carried,dragging ? 1 : 0,12,dt);
     squash=spring("squash",squash,carried*.045,260,13,dt);
     const breath=sin(t*2.05), shift=sin(t*1.35);
-    const size=petHeight(hover)/(2.69*pixels);
+    const size=petHeight(hover)/(2.72*pixels);
     const stretch=1+squash+.009*breath;
     petRoot.scale.set(size/sqrt(stretch),size*stretch,size/sqrt(stretch));
     const hop=joy*.077*Math.abs(sin(t*5))+(work ? .018*sin(t*5) : 0);

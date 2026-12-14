@@ -17,6 +17,8 @@ contextBridge.exposeInMainWorld("electronPet", {
     return () => ipcRenderer.removeListener("pet:scale-changed", handler);
   },
   focusWindow: () => ipcRenderer.send("pet:focus-window"),
+  triggerDoubaoVoice: (action) => ipcRenderer.invoke("pet:trigger-doubao-voice", action),
+  getVoiceConfig: () => ipcRenderer.invoke("pet:get-voice-config"),
   startDrag: () => ipcRenderer.send("pet:drag-start"),
   stopDrag: () => ipcRenderer.send("pet:drag-stop"),
   startResize: () => ipcRenderer.send("pet:resize-start"),

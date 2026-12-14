@@ -131,19 +131,25 @@ body.floating-mode .float-hover-bar {
 }
 #btnFloatDrag { cursor: move; font-size: 15px; }
 #btnFloatScale { background: #edf6ff; color: #28649a; min-width: 36px; }
+#btnFloatCompact { display: inline-flex; gap: 2px; background: #edf6ff; color: #28649a; }
 .micro-pill.active { background: #e4f4ff; }
 .micro-pill:hover, body.floating-mode .float-orb-btn:hover { background: #d8eeff; }
 .micro-pill.danger:hover { background: #ffe1e8; color: #bd214c; }
 
 body.floating-mode .scale-popover {
   top: 32px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  width: min(208px, calc(100% - 56px));
+  border-radius: 12px;
   padding: 3px 6px;
   gap: 3px;
   z-index: 36;
   font-size: 10px;
   background: #fcfdff;
 }
-.scale-slider { width: min(100px, 36vw); accent-color: #469ee6; cursor: pointer; }
+.scale-slider { width: 100%; margin: 0; accent-color: #469ee6; cursor: pointer; }
+.scale-settings { grid-column: 1 / -1; }
 body.floating-mode .speech-bubble {
   top: 34px;
   max-width: min(320px, calc(100% - 66px));
@@ -258,9 +264,6 @@ body.floating-mode .floating-only-inline {
 }
 #chkAutoSend { margin: 0; width: 11px; height: 11px; accent-color: #428acc; }
 body.floating-mode .result-head { flex-wrap: wrap; }
-@media (max-width: 370px) {
-  body.floating-mode #targetLabel { display: none; }
-}
 @media (max-width: 240px) {
   body.floating-mode .floating-only-inline span { display: none; }
 }
@@ -278,6 +281,14 @@ body.floating-mode .result-head { flex-wrap: wrap; }
   overflow: hidden;
 }
 
+body:not(.floating-mode) .app-shell { overflow-y: auto; }
+.pane-header {
+  flex: none;
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: var(--background, #f3f9ff);
+}
 .topbar {
   display: flex;
   align-items: center;
@@ -425,6 +436,74 @@ body.sidebar-mode .pill-btn {
 .mini-sync-btn:hover { border-color: var(--accent); }
 .mini-sync-btn:disabled { opacity: 0.6; cursor: wait; }
 
+.ctx-strip, .hub-controls, .scale-settings {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  flex: none;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.ctx-strip, .hub-controls {
+  flex-wrap: wrap;
+  padding: 4px 7px;
+  background: var(--surface-soft);
+}
+.hub-controls { border-radius: 9px; padding: 4px; }
+:is(.ctx-strip,.hub-controls,.scale-settings) label, .pet-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+}
+:is(.ctx-strip,.hub-controls,.scale-settings) input { margin: 0; accent-color: #287cca; }
+:is(.ctx-strip,.scale-settings) select {
+  font: inherit;
+  color: inherit;
+  padding: 2px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg);
+  border-radius: 6px;
+  cursor: pointer;
+  min-width: 0;
+}
+.scale-settings { font-size: 10px; }
+#sidebarCtxBadge { font-weight: 600; border-radius: 6px; padding: 2px 4px; }
+.ctx-warm { color: #944900; background: #fff0c4; border-radius: 4px; }
+.ctx-high { color: #ae2049; background: #ffe2ea; border-radius: 4px; }
+.pet-switch {
+  position: relative;
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.pet-switch input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.pet-switch-slider {
+  display: block;
+  width: 30px;
+  height: 17px;
+  padding: 2px;
+  border-radius: 20px;
+  background: #8696a9;
+  transition: background .16s;
+}
+.pet-switch-slider::before {
+  content: "";
+  display: block;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 3px #13263855;
+  transition: transform .16s;
+}
+.pet-switch input:checked + .pet-switch-slider { background: #108763; }
+.pet-switch input:checked + .pet-switch-slider::before { transform: translateX(13px); }
+.pet-switch input:focus-visible + .pet-switch-slider { outline: 2px solid var(--accent-strong); }
+.pet-switch input:disabled + .pet-switch-slider { opacity: .55; cursor: wait; }
+
 @media (max-width: 320px) {
   .sync-strip { padding-inline: 5px; font-size: 10.5px; }
   .sync-strip, .sync-controls { gap: 3px; }
@@ -496,9 +575,10 @@ body.sidebar-mode .pill-btn {
    SIDEBAR PLUGIN HUB MODE
    ========================================================= */
 body.sidebar-mode .stage-wrap {
-  flex: 0 0 160px;
-  min-height: 160px;
+  flex: 0 0 132px;
+  min-height: 132px;
 }
+body.sidebar-mode .pet-fallback { width: 120px; height: 120px; }
 
 body.sidebar-mode .speech-bubble {
   margin: 6px 8px 0;
@@ -511,7 +591,7 @@ body.sidebar-mode .sidebar-hub {
   flex-direction: column;
   flex: 1;
   min-width: 0;
-  min-height: 120px;
+  min-height: 190px;
   margin: 4px 8px 6px;
   padding: 8px;
   background: var(--glass-bg);
@@ -571,6 +651,7 @@ body.sidebar-mode .sidebar-hub {
 
 .plugin-card-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
@@ -724,16 +805,31 @@ body.sidebar-mode .quick-row {
   max-width: 100%;
 }
 
-body.sidebar-mode .composer {
-  flex-wrap: wrap;
-}
-
-body.sidebar-mode .cmd-input {
-  flex: 1 1 180px;
-}
-
 body.sidebar-mode .send-btn {
   padding: 6px 9px;
+}
+
+#btnClearInput {
+  flex: none;
+  padding: 0;
+  width: 18px;
+  height: 18px;
+  border: none;
+  color: var(--text-sub);
+  background: var(--surface-soft);
+  border-radius: 50%;
+  font-size: 11px;
+  cursor: pointer;
+}
+@media (max-width: 370px) {
+  #targetLabel { display: none; }
+  .ctx-strip, .hub-controls, .hub-controls .pet-switch { font-size: 10px; }
+  .plugin-card-top { gap: 4px; }
+}
+@media (max-width: 300px) {
+  .top-actions .pill-btn { display: none; }
+  .hub-controls .pet-switch { flex-basis: 100%; }
+  .chip-btn { padding-inline: 3px; }
 }
 
 .target-pill {
@@ -886,6 +982,9 @@ body button:focus-visible { outline: 2px solid #3d8ed2; outline-offset: 1px; }
 body button.btn-pop { animation: btnPopRipple .38s ease-out; }
 body button.btn-success-flash { animation: btnFlash .35s ease-out; }
 body button.btn-pop.btn-success-flash { animation: btnPopRipple .38s ease-out, btnFlash .35s ease-out; }
+/* Preserve the 1px gaps between micro buttons, including during click feedback. */
+body.floating-mode .float-hover-bar button:enabled:hover { transform: translateY(-1px); }
+body.floating-mode .float-hover-bar button.btn-pop { animation: btnFlash .35s ease-out; }
 @media (prefers-reduced-motion: reduce) {
   body button:enabled:is(:hover,:active) { transform: none; }
   body button.btn-pop.btn-success-flash { animation: btnFlash .22s ease-out; }

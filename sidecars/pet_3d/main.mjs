@@ -147,7 +147,7 @@ function getProfileSummary() {
     userName,
     greeting,
     hasProfile: Boolean(profile),
-    notesPreview: notes.split(/\r?\n/).slice(-6).join("\n"),
+    notesPreview: redactLines(notes.split(/\r?\n/).slice(-6).join("\n")),
   };
 }
 
@@ -293,16 +293,42 @@ function clampScale(value) {
   return Number.isFinite(value) ? Math.min(1.80, Math.max(0.24, value)) : 0.36;
 }
 
-function handleSavePetPrefs(body = {}) {
-  if (!body || typeof body !== "object" || Array.isArray(body) ||
-      !Object.hasOwn(body, "petScale") || !Number.isFinite(body.petScale)) {
-    return { httpStatus: 400, ok: false, error: "petScale must be a finite number" };
-  }
-  const petScale = clampScale(body.petScale);
-  const prefs = { ...readJsonObject(PREFS_FILE), petScale, updatedAt: new Date().toISOString() };
+const validThreshold = value => Number.isInteger(value) && value >= 10 && value <= 95;
+const validMode = value => ["auto", "right-alt-hold", "right-alt-tap", "left-alt-tap", "focus-only"].includes(value);
+const isBoolean = value => typeof value === "boolean";
+const prefValidators = {
+  petScale: Number.isFinite,
+  autoCompactEnabled: isBoolean,
+  autoCompactThreshold: validThreshold,
+  doubaoTriggerMode: validMode,
+  autoLaunchWithSidecar: isBoolean,
+};
+
+function updatePetPrefs(changes) {
+  const prefs = { ...readJsonObject(PREFS_FILE), ...changes, updatedAt: new Date().toISOString() };
   fs.mkdirSync(MEMORY_DIR, { recursive: true });
-  fs.writeFileSync(PREFS_FILE, JSON.stringify(prefs, null, 2), "utf8");
-  return { ok: true, petScale };
+  const tmp = PREFS_FILE + "." + process.pid + ".tmp";
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(prefs, null, 2), "utf8");
+    fs.renameSync(tmp, PREFS_FILE);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+function handleSavePetPrefs(body = {}) {
+  if (!body || typeof body !== "object" || Array.isArray(body) || !Object.keys(body).length) {
+    return { httpStatus: 400, ok: false, error: "缺少桌宠设置" };
+  }
+  const changes = {};
+  for (const [key, value] of Object.entries(body)) {
+    if (!Object.hasOwn(prefValidators, key) || !prefValidators[key](value)) {
+      return { httpStatus: 400, ok: false, error: "无效的桌宠设置：" + key };
+    }
+    changes[key] = key === "petScale" ? clampScale(value) : value;
+  }
+  updatePetPrefs(changes);
+  return { ok: true, ...changes };
 }
 
 function getFloatingStatus(expectedBridgeUrl = "") {
@@ -369,49 +395,28 @@ function launchFloating(bridgeUrl = "") {
     return { ok: true, running: true, pid: status.pid, message: "桌面透明小重力已经在运行中啦~" };
   }
 
-  if (fs.existsSync(ELECTRON_EXE) && fs.existsSync(ELECTRON_MAIN)) {
-    const args = [ELECTRON_MAIN];
-    if (bridgeUrl) {
-      args.push("--url", bridgeUrl);
-    }
-    const env = { ...process.env, PET_BRIDGE_TOKEN: BRIDGE_TOKEN };
-    delete env.ELECTRON_RUN_AS_NODE;
-    const child = spawn(ELECTRON_EXE, args, {
-      cwd: __dirname,
-      env,
-      detached: true,
-      stdio: "ignore",
-      windowsHide: false,
-    });
+  const electron = fs.existsSync(ELECTRON_EXE) && fs.existsSync(ELECTRON_MAIN);
+  const exe = electron ? ELECTRON_EXE : fs.existsSync(PET_PYTHONW) ? PET_PYTHONW : PET_PYTHON;
+  const script = electron ? ELECTRON_MAIN : PET_DESKTOP_PY;
+  if (!fs.existsSync(exe) || !fs.existsSync(script)) {
+    return { ok: false, running: false, error: "未找到 Electron 或 Python 桌宠运行环境" };
+  }
+  const args = bridgeUrl ? [script, "--url", bridgeUrl] : [script];
+  const env = { ...process.env, PET_BRIDGE_TOKEN: BRIDGE_TOKEN };
+  if (electron) delete env.ELECTRON_RUN_AS_NODE;
+  try {
+    const child = spawn(exe, args, { cwd: __dirname, env, detached: true, stdio: "ignore", windowsHide: false });
+    child.once("error", err => console.warn("Pet launch failed:", err.message));
+    if (!child.pid) return { ok: false, running: false, error: "桌宠进程启动失败。" };
     child.unref();
     writeFloatingMeta(child.pid, bridgeUrl);
     return {
-      ok: true,
-      running: true,
-      pid: child.pid,
-      engine: "electron",
-      message: "透明桌面悬浮宠「小重力」已弹出！指向我即可唤醒互动菜单~",
+      ok: true, running: true, pid: child.pid, engine: electron ? "electron" : "pywebview",
+      message: electron ? "透明桌面悬浮宠「小重力」已弹出！指向我即可唤醒互动菜单~" : "小重力已弹出到桌面！",
     };
+  } catch (err) {
+    return { ok: false, running: false, error: "桌宠启动失败：" + err.message };
   }
-
-  const py = fs.existsSync(PET_PYTHONW) ? PET_PYTHONW : PET_PYTHON;
-  if (!fs.existsSync(py)) {
-    return { ok: false, running: false, error: "未找到 Electron 或 Python 桌宠运行环境" };
-  }
-  const args = [PET_DESKTOP_PY];
-  if (bridgeUrl) {
-    args.push("--url", bridgeUrl);
-  }
-  const child = spawn(py, args, {
-    cwd: __dirname,
-    env: { ...process.env, PET_BRIDGE_TOKEN: BRIDGE_TOKEN },
-    detached: true,
-    stdio: "ignore",
-    windowsHide: false,
-  });
-  child.unref();
-  writeFloatingMeta(child.pid, bridgeUrl);
-  return { ok: true, running: true, pid: child.pid, engine: "pywebview", message: "小重力已弹出到桌面！" };
 }
 
 let restarting = false;
@@ -490,16 +495,202 @@ async function handleSnapshot(body = {}) {
 }
 
 function looksSensitiveSecret(text) {
-  return /(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|AIza[0-9A-Za-z\-_]{30,}|xox[baprs]-[0-9A-Za-z-]{10,}|AKIA[0-9A-Z]{16})/i.test(
+  return /(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|AIza[0-9A-Za-z\-_]{30,}|xox[baprs]-[0-9A-Za-z-]{10,}|AKIA[0-9A-Z]{16}|\bBearer\s+[A-Za-z0-9\-._~+/]+=*|\b(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)\s*[:=]\s*["']?[^\s"']{6,})/i.test(
     String(text || "")
   );
 }
 
 function redactLines(text) {
-  return String(text || "")
+  const withoutPem = String(text || "").replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi,
+    "[已脱敏私钥块]"
+  );
+  return withoutPem
     .split(/\r?\n/)
     .map((line) => (looksSensitiveSecret(line) ? "[已脱敏疑似凭据]" : line))
     .join("\n");
+}
+
+const BRAIN_DIR = path.join(os.homedir(), ".gemini", "antigravity", "brain");
+const transcriptPath = id => path.join(BRAIN_DIR, id, ".system_generated", "logs", "transcript.jsonl");
+const validConversationId = id => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id);
+
+function getActiveConversationId(sidecarApp, { allowGlobalFallback = false } = {}) {
+  for (const candidate of [sidecarApp?.config?.conversationId, process.env.ANTIGRAVITY_CONVERSATION_ID]) {
+    const id = typeof candidate === "string" && candidate.trim();
+    if (id) return validConversationId(id) ? id : "";
+  }
+  if (!allowGlobalFallback) return "";
+  let newest = "", modified = -1;
+  try {
+    for (const entry of fs.readdirSync(BRAIN_DIR, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !validConversationId(entry.name)) continue;
+      try {
+        const stat = fs.statSync(transcriptPath(entry.name));
+        if (stat.isFile() && stat.mtimeMs > modified) {
+          newest = entry.name;
+          modified = stat.mtimeMs;
+        }
+      } catch { /* Conversation without a transcript. */ }
+    }
+  } catch { /* Brain directory not created yet. */ }
+  return newest;
+}
+
+function readTail(file, maxBytes = 524288) {
+  const fd = fs.openSync(file, "r");
+  try {
+    const size = fs.fstatSync(fd).size;
+    const buf = Buffer.alloc(Math.min(maxBytes, size));
+    const count = fs.readSync(fd, buf, 0, buf.length, size - buf.length);
+    return buf.toString("utf8", 0, count);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readConversation(sidecarApp, { allowGlobalFallback = false } = {}) {
+  const conversationId = getActiveConversationId(sidecarApp, { allowGlobalFallback });
+  const entries = [];
+  if (conversationId) {
+    try {
+      for (const line of readTail(transcriptPath(conversationId)).split("\n")) {
+        try {
+          const item = JSON.parse(line);
+          if (["USER_INPUT", "PLANNER_RESPONSE", "CHECKPOINT"].includes(item?.type)) entries.push(item);
+        } catch { /* The first or last line can be partial. */ }
+      }
+    } catch { /* Missing or unreadable transcript. */ }
+  }
+  return { conversationId, entries };
+}
+
+const tokenFields = ["input_tokens", "cache_read_tokens", "output_tokens"];
+const isCount = n => Number.isSafeInteger(n) && n >= 0;
+
+function getContextStatus(sidecarApp, { allowGlobalFallback = true, conversation = null } = {}) {
+  const { conversationId, entries } = conversation ?? readConversation(sidecarApp, { allowGlobalFallback });
+  const prefs = readJsonObject(PREFS_FILE);
+  const latest = entries.findLast(row => row.type !== "USER_INPUT" && tokenFields.some(k => isCount(row[k])));
+  const model = typeof latest?.model === "string" && latest.model.trim()
+    ? latest.model : entries.findLast(row => typeof row.model === "string" && row.model.trim())?.model || "";
+  const stepIndex = isCount(latest?.step_index) ? latest.step_index : null;
+  const lastCheckpointStep = entries.findLast(row => row.type === "CHECKPOINT" && isCount(row.step_index))?.step_index ?? null;
+  const usedTokens = latest ? tokenFields.reduce((sum, k) => sum + (isCount(latest[k]) ? latest[k] : 0), 0) : null;
+  const limitTokens = isCount(prefs.contextLimitTokens) && prefs.contextLimitTokens > 0 ? prefs.contextLimitTokens
+    : /claude/i.test(model) ? 200000 : /gpt-/i.test(model) ? 400000 : 1000000;
+  const history = prefs.compactHistory && typeof prefs.compactHistory === "object" ? prefs.compactHistory : {};
+  const convRecord = conversationId && history[conversationId] && typeof history[conversationId] === "object"
+    ? history[conversationId] : {};
+  const rawPercent = usedTokens === null ? null : Math.min(100, (usedTokens / limitTokens) * 100);
+  return {
+    ok: true, conversationId, model, stepIndex, lastCheckpointStep,
+    justCompacted: lastCheckpointStep !== null && lastCheckpointStep >= (stepIndex ?? -1),
+    usedTokens, limitTokens,
+    rawPercent,
+    percent: rawPercent === null ? null : Math.round(rawPercent * 10) / 10,
+    autoCompactEnabled: prefs.autoCompactEnabled !== false,
+    autoCompactThreshold: validThreshold(prefs.autoCompactThreshold) ? prefs.autoCompactThreshold : 50,
+    lastAutoCompactStep: isCount(convRecord.stepIndex) ? convRecord.stepIndex : null,
+    lastAttemptCheckpointStep: isCount(convRecord.checkpointStep) ? convRecord.checkpointStep : (convRecord.checkpointStep === null ? null : undefined),
+    lastAutoCompactAt: isCount(convRecord.at) ? convRecord.at : null,
+    lastCompactSource: typeof convRecord.source === "string" ? convRecord.source : null,
+    lastCompactDispatched: convRecord.dispatched === true,
+    autoLaunchWithSidecar: prefs.autoLaunchWithSidecar === true,
+    doubaoTriggerMode: validMode(prefs.doubaoTriggerMode) ? prefs.doubaoTriggerMode : "auto",
+    hasAntigravityBridge: Boolean(sidecarApp),
+  };
+}
+
+function saveCheckpoint(status, entries) {
+  const now = new Date();
+  const stamp = now.toLocaleDateString("sv-SE") + "-" + now.toTimeString().slice(0, 8).replaceAll(":", "");
+  const dir = path.join(MEMORY_DIR, "notebooks");
+  const notesPath = path.join(MEMORY_DIR, "notes.md");
+  const filename = "compact-checkpoint-" + stamp + ".md";
+  const checkpointPath = path.join(dir, filename);
+  const quote = text => redactLines(text).trim().slice(-1600).replace(/^/gm, "> ");
+  const turns = entries.filter(row => row.type !== "CHECKPOINT" && typeof row.content === "string" && row.content.trim())
+    .slice(-12).map(row => "### " + (row.type === "USER_INPUT" ? "用户" : "助理") + "\n\n" + quote(row.content));
+  let notes = "";
+  if (fs.existsSync(notesPath)) notes = quote(readTail(notesPath, 16384));
+  const usage = status.percent === null ? "暂无计量" : status.usedTokens + " / " + status.limitTokens + " (" + status.percent + "%)";
+  const markdown = [
+    "# 对话交接记录", now.toLocaleString("zh-CN"),
+    "会话：" + status.conversationId + " · 步骤：" + (status.stepIndex ?? "未知") + " · 上下文：" + usage,
+    "## 近期对话摘录", turns.join("\n\n") || "最近的日志中没有可用的对话正文。", "## 近期随手记", notes || "暂无随手记", "",
+  ].join("\n\n");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(checkpointPath, markdown, { flag: "wx", encoding: "utf8" });
+  fs.appendFileSync(notesPath, "\n- [" + stamp + "] [对话交接记录](notebooks/" + filename + ") · " + usage + "\n", "utf8");
+  return checkpointPath;
+}
+
+async function dispatchCompact(sidecarApp, convId, { allowSystemFallback = false } = {}) {
+  if (!sidecarApp || !convId) return false;
+  const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
+  if (exe && fs.existsSync(exe)) {
+    try {
+      execFileSync(exe, ["agentapi", "send-message", "--as-user", convId, "/compact"],
+        { timeout: 8000, windowsHide: true, stdio: "ignore" });
+      return true;
+    } catch { /* Fall back only when allowed. */ }
+  }
+  if (!allowSystemFallback) return false;
+  try {
+    const result = await sidecarApp.sendMessage(convId, "/compact");
+    return result !== false && result?.ok !== false;
+  } catch { return false; }
+}
+
+let compactingContext = false;
+async function handleCompactContext(sidecarApp, body = {}, snapshot = null) {
+  if (compactingContext) return { ok: false, httpStatus: 409, error: "正在保存交接记录，请稍候。" };
+  compactingContext = true;
+  try {
+    const isAuto = body.source === "auto-50";
+    const conversation = snapshot?.conversation ?? readConversation(sidecarApp, { allowGlobalFallback: !isAuto });
+    const status = snapshot?.status ?? getContextStatus(sidecarApp, { allowGlobalFallback: !isAuto, conversation });
+    const { conversationId, stepIndex, lastCheckpointStep, percent } = status;
+    if (!conversationId || !conversation.entries.length) {
+      return { ok: false, httpStatus: 404, error: "未找到当前激活对话内容，请在 Antigravity 主窗口手动输入 /compact。" };
+    }
+    const checkpointPath = saveCheckpoint(status, conversation.entries);
+    const dispatched = await dispatchCompact(sidecarApp, conversationId, { allowSystemFallback: false });
+    const prev = readJsonObject(PREFS_FILE);
+    const history = prev.compactHistory && typeof prev.compactHistory === "object" ? { ...prev.compactHistory } : {};
+    history[conversationId] = {
+      stepIndex,
+      checkpointStep: lastCheckpointStep ?? null,
+      at: Date.now(),
+      source: isAuto ? "auto" : "manual",
+      dispatched,
+    };
+    updatePetPrefs({ compactHistory: history });
+    const message = "已保存交接记录，" + (dispatched ? "已以用户身份提交 /compact 请求。" : "未能通过 --as-user 提交压缩请求。") +
+      "若 Antigravity 主窗未自动压缩，请在对话框输入 /compact 或打开下方交接文件。";
+    return { ok: true, checkpointPath, percentBefore: percent, dispatched, message };
+  } catch (err) {
+    return { ok: false, httpStatus: 500, error: "交接记录或设置保存失败：" + err.message };
+  } finally {
+    compactingContext = false;
+  }
+}
+
+function watchContext(app) {
+  if (compactingContext) return;
+  const conversation = readConversation(app, { allowGlobalFallback: false });
+  if (!conversation.conversationId) return;
+  const s = getContextStatus(app, { allowGlobalFallback: false, conversation });
+  const sameWindowAttempted = s.lastAttemptCheckpointStep !== undefined && s.lastAttemptCheckpointStep === (s.lastCheckpointStep ?? null);
+  if (s.autoCompactEnabled && s.rawPercent !== null && s.rawPercent >= s.autoCompactThreshold
+      && s.stepIndex !== null && !sameWindowAttempted
+      && s.stepIndex > (s.lastAutoCompactStep ?? -1) && s.stepIndex > (s.lastCheckpointStep ?? -1)
+      && Date.now() - (s.lastAutoCompactAt ?? 0) >= 90000) {
+    void handleCompactContext(app, { source: "auto-50" }, { conversation, status: s }).then(result => {
+      if (!result.ok) console.warn("Auto-compact failed:", result.error);
+    });
+  }
 }
 
 async function handleClipboard() {
@@ -839,8 +1030,10 @@ function createLoopbackServer({ sidecarApp = null, requireToken = true, smokeRea
       }
 
       if (req.method === "GET" && url.pathname === "/api/profile") {
+        const summary = getProfileSummary();
+        if (smokeReadOnly) summary.notesPreview = "";
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify(getProfileSummary()));
+        res.end(JSON.stringify(summary));
         return;
       }
       if (req.method === "GET" && url.pathname === "/api/plugins") {
@@ -849,6 +1042,11 @@ function createLoopbackServer({ sidecarApp = null, requireToken = true, smokeRea
         return;
       }
       const floatingUrl = floatingUrlForPort(listenPort);
+      if (req.method === "GET" && url.pathname === "/api/context-status") {
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(getContextStatus(sidecarApp)));
+        return;
+      }
       if (req.method === "GET" && url.pathname === "/api/pet-status") {
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ ...getFloatingStatus(floatingUrl), hasAntigravityBridge: Boolean(sidecarApp) }));
@@ -888,6 +1086,9 @@ function createLoopbackServer({ sidecarApp = null, requireToken = true, smokeRea
         } else if (url.pathname === "/api/antigravity") {
           status = 200;
           result = await handleAntigravitySend(sidecarApp, body);
+        } else if (url.pathname === "/api/compact-context") {
+          result = await handleCompactContext(sidecarApp);
+          status = result.httpStatus || 200;
         } else if (url.pathname === "/api/pet-prefs") {
           result = handleSavePetPrefs(body);
           status = result.httpStatus || 200;
@@ -957,6 +1158,8 @@ if (!isStandalone) {
   app.api("/api/plugins", () => listInstalledPlugins(), "GET");
   app.api("/api/pet-status", () => jsonResponse({ ...getFloatingStatus(bridgeUrl), hasAntigravityBridge: true }), "GET");
   app.api("/api/pet-prefs", data => jsonResponse(handleSavePetPrefs(data)), "POST");
+  app.api("/api/context-status", () => jsonResponse(getContextStatus(app)), "GET");
+  app.api("/api/compact-context", async () => jsonResponse(await handleCompactContext(app)), "POST");
   app.api("/api/snapshot", async (data) => await handleSnapshot(data || {}), "POST");
   app.api("/api/clipboard", async () => await handleClipboard(), "POST");
   app.api("/api/notebook", (data) => handleUploadNotebook(app, data || {}), "POST");
@@ -969,6 +1172,11 @@ if (!isStandalone) {
 
   // The SDK registers its own /preload.js inside run(), outside STATIC_ROUTES.
   const sdkServer = await app.run();
+  setInterval(() => watchContext(app), 12000).unref();
+  if (readJsonObject(PREFS_FILE).autoLaunchWithSidecar === true) {
+    const launch = await toggleFloating(bridgeUrl, "start");
+    if (!launch.ok) console.warn(launch.error);
+  }
   sdkServer?.prependListener?.("request", (req, res) => {
     if (req.url?.split("?")[0] === "/preload.js") res.setHeader("Cache-Control", CACHE_CONTROL);
   });

@@ -1,5 +1,7 @@
 const { app, BrowserWindow, clipboard, ipcMain, screen, shell } = require("electron");
-const { spawn } = require("node:child_process");
+const { execFile, spawn } = require("node:child_process");
+const { createInterface } = require("node:readline");
+const { promisify } = require("node:util");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -100,7 +102,14 @@ function savePrefsNow() {
       height: bounds.height,
       updatedAt: new Date().toISOString(),
     };
-    fs.writeFileSync(PREFS_FILE, JSON.stringify(payload, null, 2), "utf8");
+    // Keep the polling sidecar from observing partially written JSON.
+    const tmp = PREFS_FILE + "." + process.pid + ".tmp";
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
+      fs.renameSync(tmp, PREFS_FILE);
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
     lastSeenPrefsUpdatedAt = payload.updatedAt;
     scaleChangedLocally = false;
   } catch {}
@@ -326,7 +335,9 @@ function startWindowResize() {
 }
 
 function isTrustedSender(event) {
-  if (!trustedOrigin) return false;
+  if (!trustedOrigin || !mainWindow || mainWindow.isDestroyed()) return false;
+  if (event?.sender !== mainWindow.webContents) return false;
+  if (event?.senderFrame && event.senderFrame !== mainWindow.webContents.mainFrame) return false;
   const senderUrl = String(event?.senderFrame?.url || event?.sender?.getURL?.() || "");
   try {
     return new URL(senderUrl).origin === trustedOrigin;
@@ -388,6 +399,231 @@ ipcMain.handle("pet:read-clipboard", (evt) => {
     return { ok: true, sensitive: false, text: raw.slice(0, 8000) };
   } catch {
     return { ok: true, sensitive: false, text: "", message: "剪贴板当前不可读" };
+  }
+});
+
+const VK_RMENU = 0xA5, VK_LMENU = 0xA4, VK_SPACE = 0x20;
+const canTriggerVoice = process.platform === "win32" && !temporaryProfile;
+const queryRegistry = promisify(execFile);
+
+// Doubao stores the Alt bit (1) plus a side flag (0x800 for right Alt).
+// Accept only the voice shortcuts we can reproduce safely.
+function voiceShortcut(shortcut) {
+  if (!shortcut) return null;
+  const item = Array.isArray(shortcut) ? { modifiers: shortcut, keyCode: 0 } : shortcut;
+  if (typeof item !== "object" || item.enabled === false) return null;
+  const key = Number(item.keyCode ?? 0);
+  const rawFlags = item.modifiers ?? item.modifierFlags ?? 0;
+  const side = String(Array.isArray(rawFlags) ? rawFlags.join(",") : rawFlags).replace(/[_ -]/g, "").toLowerCase();
+  let alt;
+  if (key === VK_RMENU || key === VK_LMENU) alt = key;
+  else if (key !== 0 && key !== VK_SPACE && key !== 0x12 && key !== -2) return null;
+  else if (["leftalt", "lalt", "1025", "1024", "0xa4", "164"].includes(side)) alt = VK_LMENU;
+  else if (["rightalt", "ralt", "alt", "2049", "2048", "1", "0xa5", "165", "0x12", "18"].includes(side) || key === 0x12) alt = VK_RMENU;
+  else return null;
+  return { alt, space: key === VK_SPACE };
+}
+
+function voiceSettings(state) {
+  const single = voiceShortcut(state?.singleClick ?? state?.voiceShortcut);
+  const hold = state?.longPress ?? state?.voiceLongPressShortcut;
+  const long = voiceShortcut(hold);
+  if (!single && !long) return null;
+  const holdMs = Number(hold?.holdMs);
+  return { single, long, holdMs: Number.isInteger(holdMs) && holdMs > 0 ? Math.min(2000, holdMs) : 180 };
+}
+
+async function detectDoubaoVoiceHotkey() {
+  try {
+    const { stdout } = await queryRegistry("reg.exe", ["query",
+      "HKCU\\Software\\DoubaoIme\\Interop\\Voice\\v1\\Sessions", "/s"],
+      { windowsHide: true, timeout: 2000, maxBuffer: 1024 * 1024 });
+    const sessions = [];
+    for (const line of stdout.split(/\r?\n/)) {
+      const json = line.match(/\bREG_(?:EXPAND_)?SZ\s+(\{.*\})/);
+      if (!json) continue;
+      try {
+        const session = JSON.parse(json[1]);
+        const settings = voiceSettings(session.state ?? session);
+        if (!settings) continue;
+        const stamp = session.updatedAt ?? session.updatedAtMs ?? session.timestamp ?? session.state?.updatedAt;
+        sessions.unshift({ settings, active: Boolean(session.active ?? session.isActive ?? session.state?.active),
+          time: Number(stamp) || Date.parse(stamp) || 0 });
+      } catch { /* Ignore malformed or expired session records. */ }
+    }
+    sessions.sort((a, b) => b.active - a.active || b.time - a.time);
+    if (sessions.length) return sessions[0].settings;
+  } catch { /* No live IME session. */ }
+  if (process.env.APPDATA) {
+    try {
+      const file = path.join(process.env.APPDATA, "DoubaoIME", "conf", "config.json");
+      const config = JSON.parse((await fs.promises.readFile(file, "utf8")).replace(/^\uFEFF/, ""));
+      const settings = voiceSettings(config.voice ?? config);
+      if (settings) return settings;
+    } catch { /* First run or missing config. */ }
+  }
+  return { single: { alt: VK_RMENU, space: false }, holdMs: 180 };
+}
+
+let detection, detectedAt = 0;
+async function getVoiceConfig() {
+  const pref = loadPrefs().doubaoTriggerMode;
+  const mode = ["right-alt-tap", "right-alt-hold", "left-alt-tap", "focus-only"].includes(pref) ? pref : "auto";
+  if (!canTriggerVoice || mode === "focus-only") return { mode: "focus-only", toggle: false };
+  if (!detection || Date.now() - detectedAt > 12000) {
+    detectedAt = Date.now();
+    detection = detectDoubaoVoiceHotkey();
+  }
+  const { single, long, holdMs } = await detection;
+  const auto = mode === "auto";
+  const shortcut = auto ? single || long : { alt: mode === "left-alt-tap" ? VK_LMENU : VK_RMENU, space: false };
+  const hold = mode === "right-alt-hold" || (auto && !single);
+  const label = (hold ? "长按" : "") + (shortcut.alt === VK_RMENU ? "右Alt" : "左Alt") + (shortcut.space ? "+空格" : "");
+  return { mode, ...shortcut, holdMs: hold ? holdMs : 0, toggle: !hold, label };
+}
+
+// The mouse member gives the native INPUT union its correct size on x86 and x64.
+const sendInputSource = `
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+public static class PetVoice {
+  [StructLayout(LayoutKind.Sequential)] struct Keyboard {
+    public ushort vk, scan; public uint flags, time; public UIntPtr extra;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct Mouse {
+    public int x, y; public uint data, flags, time; public UIntPtr extra;
+  }
+  [StructLayout(LayoutKind.Explicit)] struct Payload {
+    [FieldOffset(0)] public Keyboard key; [FieldOffset(0)] public Mouse mouse;
+  }
+  [StructLayout(LayoutKind.Sequential)] struct Input { public uint type; public Payload data; }
+  [DllImport("user32.dll")] static extern uint SendInput(uint count, Input[] input, int size);
+  [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  const uint KEYEVENTF_EXTENDEDKEY = 0x0001, KEYEVENTF_KEYUP = 0x0002;
+  static Input Key(ushort vk, bool up) {
+    Input i = new Input();
+    i.type = 1;
+    i.data.key.vk = vk;
+    i.data.key.scan = (ushort)MapVirtualKey(vk, 0);
+    i.data.key.flags = (vk == 0xA5 ? KEYEVENTF_EXTENDEDKEY : 0u) | (up ? KEYEVENTF_KEYUP : 0u);
+    return i;
+  }
+  static bool Send(params Input[] keys) {
+    return SendInput((uint)keys.Length, keys, Marshal.SizeOf(typeof(Input))) == keys.Length;
+  }
+  public static bool Trigger(long hwnd, ushort alt, bool space, int hold) {
+    if (GetForegroundWindow().ToInt64() != hwnd) return false;
+    Input[] down = space ? new Input[]{Key(alt,false),Key(32,false)} : new Input[]{Key(alt,false)};
+    Input[] up = space ? new Input[]{Key(32,true),Key(alt,true)} : new Input[]{Key(alt,true)};
+    bool ok = false;
+    try {
+      ok = Send(down);
+      if (ok) Thread.Sleep(hold > 0 ? hold : 16);
+    } finally { ok = Send(up) && ok; }
+    return ok;
+  }
+}
+`.replace(/\s+/g, " ").trim();
+
+let voiceWorker, voiceReady, voiceBusy = false, openedToggle, quitting = false, voiceSuppressUntil = 0;
+function startVoiceWorker() {
+  if (!canTriggerVoice || quitting) throw Error("Voice worker unavailable");
+  if (voiceWorker) return voiceReady;
+  const proc = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "-"],
+    { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+  voiceWorker = proc;
+  const output = createInterface({ input: proc.stdout });
+  let closed = false;
+  function stop() {
+    if (closed) return;
+    closed = true;
+    if (voiceWorker === proc) voiceWorker = null;
+    try { output.close(); } catch {}
+    if (!proc.killed) try { proc.kill(); } catch {}
+  }
+  proc.once("exit", stop);
+  proc.once("error", stop);
+  proc.stdin.on("error", stop);
+  function request(command) {
+    if (closed || !proc.stdin.writable) return Promise.reject(Error("语音助手已退出"));
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => { stop(); fail(Error("豆包快捷键超时")); }, 6000);
+      const cleanup = () => {
+        clearTimeout(timer);
+        output.off("close", onClose);
+        output.off("line", onLine);
+        proc.off("exit", onClose);
+        proc.off("error", onClose);
+      };
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+      const onClose = () => fail(Error("豆包快捷键工作进程已关闭"));
+      const onLine = line => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (line === "True") resolve();
+        else reject(Error("豆包快捷键未发送，请确认桌宠窗口已聚焦。"));
+      };
+      output.once("line", onLine);
+      output.once("close", onClose);
+      proc.once("exit", onClose);
+      proc.once("error", onClose);
+      try {
+        proc.stdin.write(command + "\r\n");
+      } catch (err) {
+        fail(err);
+      }
+    });
+  }
+  // Commands are single lines, with only native window handles and validated numbers as arguments.
+  voiceReady = request("try { Add-Type -ErrorAction Stop -TypeDefinition '" + sendInputSource +
+    "'; $true } catch { $false }").then(() => request).catch(err => { stop(); throw err; });
+  return voiceReady;
+}
+
+ipcMain.handle("pet:get-voice-config", async evt => {
+  if (!isTrustedSender(evt)) throw Error("Untrusted IPC sender");
+  const config = await getVoiceConfig();
+  if (!quitting && config.mode !== "focus-only") startVoiceWorker().catch(() => {});
+  return config;
+});
+
+ipcMain.handle("pet:trigger-doubao-voice", async (evt, action) => {
+  if (!isTrustedSender(evt) || !["open", "close"].includes(action)) throw Error("Invalid voice request");
+  if (!canTriggerVoice || voiceBusy) return { ok: false, toggle: false };
+  voiceBusy = true;
+  try {
+    const config = action === "close" ? openedToggle : await getVoiceConfig();
+    openedToggle = null;
+    if (!config || config.mode === "focus-only") return { ok: true, toggle: false, mode: "focus-only" };
+    const request = await startVoiceWorker();
+    if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };
+    setMouseInteractive(true);
+    mainWindow.show();
+    mainWindow.moveTop();
+    mainWindow.focus();
+    if (typeof app.focus === "function") app.focus({ steal: true });
+    for (let i = 0; i < 10 && !mainWindow.isFocused(); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    if (mainWindow.isDestroyed() || !mainWindow.isFocused()) return { ok: false };
+    await new Promise((r) => setTimeout(r, 25));
+    const handle = mainWindow.getNativeWindowHandle();
+    const hwnd = handle.length === 8 ? handle.readBigInt64LE() : handle.readInt32LE();
+    voiceSuppressUntil = Date.now() + (config.holdMs || 0) + 450;
+    await request("[PetVoice]::Trigger(" + hwnd + ", " + config.alt + ", $" + config.space + ", " + config.holdMs + ")");
+    if (action === "open" && config.toggle) openedToggle = config;
+    return { ok: true, ...config };
+  } finally {
+    voiceBusy = false;
   }
 });
 
@@ -499,6 +735,13 @@ if (!gotLock) {
       },
     });
 
+    mainWindow.setMenuBarVisibility(false);
+    mainWindow.removeMenu?.();
+    mainWindow.webContents.on("before-input-event", (evt, input) => {
+      if (Date.now() <= voiceSuppressUntil && (input.alt || input.key === "Alt") && (input.key === " " || input.code === "Space" || input.key === "Alt")) {
+        evt.preventDefault();
+      }
+    });
     mainWindow.setAlwaysOnTop(true, "screen-saver");
     if (!IS_SMOKE) {
       mainWindow.setIgnoreMouseEvents(true, { forward: true });
@@ -569,6 +812,8 @@ if (!gotLock) {
   }).catch(failLaunch);
 
   app.on("will-quit", () => {
+    quitting = true;
+    voiceWorker?.kill();
     clearInterval(prefsWatchTimer);
     stopWindowDrag();
     stopWindowResize();
