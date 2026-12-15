@@ -626,21 +626,16 @@ function saveCheckpoint(status, entries) {
   return checkpointPath;
 }
 
-async function dispatchCompact(sidecarApp, convId, { allowSystemFallback = false } = {}) {
-  if (!sidecarApp || !convId) return false;
-  const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
-  if (exe && fs.existsSync(exe)) {
-    try {
-      execFileSync(exe, ["agentapi", "send-message", "--as-user", convId, "/compact"],
-        { timeout: 8000, windowsHide: true, stdio: "ignore" });
-      return true;
-    } catch { /* Fall back only when allowed. */ }
-  }
-  if (!allowSystemFallback) return false;
+async function dispatchCompact(sidecarApp, checkpointPath, summary) {
+  if (!sidecarApp) return { handedOff: false };
   try {
-    const result = await sidecarApp.sendMessage(convId, "/compact");
-    return result !== false && result?.ok !== false;
-  } catch { return false; }
+    const prompt = `请读取并承接对话交接记录 ${checkpointPath} 中的近期进展，继续协助用户当前工作：\n${summary}`;
+    const result = sidecarApp.startConversation(prompt, {
+      model: "flash",
+      projectId: sidecarApp.config?.projectId || undefined,
+    });
+    return { handedOff: result !== false && result?.ok !== false };
+  } catch { return { handedOff: false }; }
 }
 
 let compactingContext = false;
@@ -648,7 +643,8 @@ async function handleCompactContext(sidecarApp, body = {}, snapshot = null) {
   if (compactingContext) return { ok: false, httpStatus: 409, error: "正在保存交接记录，请稍候。" };
   compactingContext = true;
   try {
-    const isAuto = body.source === "auto-50";
+    const isAuto = body?.source === "auto-50";
+    const startHandoff = body?.startHandoff === true;
     const conversation = snapshot?.conversation ?? readConversation(sidecarApp, { allowGlobalFallback: !isAuto });
     const status = snapshot?.status ?? getContextStatus(sidecarApp, { allowGlobalFallback: !isAuto, conversation });
     const { conversationId, stepIndex, lastCheckpointStep, percent } = status;
@@ -656,7 +652,9 @@ async function handleCompactContext(sidecarApp, body = {}, snapshot = null) {
       return { ok: false, httpStatus: 404, error: "未找到当前激活对话内容，请在 Antigravity 主窗口手动输入 /compact。" };
     }
     const checkpointPath = saveCheckpoint(status, conversation.entries);
-    const dispatched = await dispatchCompact(sidecarApp, conversationId, { allowSystemFallback: false });
+    const handoff = startHandoff
+      ? await dispatchCompact(sidecarApp, checkpointPath, `上轮上下文 ${percent ?? "--"}%，交接文件已保存。`)
+      : { handedOff: false };
     const prev = readJsonObject(PREFS_FILE);
     const history = prev.compactHistory && typeof prev.compactHistory === "object" ? { ...prev.compactHistory } : {};
     history[conversationId] = {
@@ -664,12 +662,15 @@ async function handleCompactContext(sidecarApp, body = {}, snapshot = null) {
       checkpointStep: lastCheckpointStep ?? null,
       at: Date.now(),
       source: isAuto ? "auto" : "manual",
-      dispatched,
+      dispatched: handoff.handedOff,
     };
     updatePetPrefs({ compactHistory: history });
-    const message = "已保存交接记录，" + (dispatched ? "已以用户身份提交 /compact 请求。" : "未能通过 --as-user 提交压缩请求。") +
-      "若 Antigravity 主窗未自动压缩，请在对话框输入 /compact 或打开下方交接文件。";
-    return { ok: true, checkpointPath, percentBefore: percent, dispatched, message };
+    const message = handoff.handedOff
+      ? "已保存交接记录，并为你新开轻量化续接对话！"
+      : isAuto
+        ? `上下文已达 ${percent ?? "--"}%，交接快照已自动归档；请到 Antigravity 主框输入 /compact 完成原生压缩。`
+        : "已保存交接快照（Antigravity 暂不支持侧边栏直接执行 /compact，已为你准备好 /compact 指令，切到主框粘贴回车即可原生压缩）。";
+    return { ok: true, checkpointPath, percentBefore: percent, dispatched: handoff.handedOff, slashCommand: "/compact", message };
   } catch (err) {
     return { ok: false, httpStatus: 500, error: "交接记录或设置保存失败：" + err.message };
   } finally {
@@ -1087,7 +1088,7 @@ function createLoopbackServer({ sidecarApp = null, requireToken = true, smokeRea
           status = 200;
           result = await handleAntigravitySend(sidecarApp, body);
         } else if (url.pathname === "/api/compact-context") {
-          result = await handleCompactContext(sidecarApp);
+          result = await handleCompactContext(sidecarApp, body);
           status = result.httpStatus || 200;
         } else if (url.pathname === "/api/pet-prefs") {
           result = handleSavePetPrefs(body);
@@ -1159,7 +1160,7 @@ if (!isStandalone) {
   app.api("/api/pet-status", () => jsonResponse({ ...getFloatingStatus(bridgeUrl), hasAntigravityBridge: true }), "GET");
   app.api("/api/pet-prefs", data => jsonResponse(handleSavePetPrefs(data)), "POST");
   app.api("/api/context-status", () => jsonResponse(getContextStatus(app)), "GET");
-  app.api("/api/compact-context", async () => jsonResponse(await handleCompactContext(app)), "POST");
+  app.api("/api/compact-context", async (data) => jsonResponse(await handleCompactContext(app, data || {})), "POST");
   app.api("/api/snapshot", async (data) => await handleSnapshot(data || {}), "POST");
   app.api("/api/clipboard", async () => await handleClipboard(), "POST");
   app.api("/api/notebook", (data) => handleUploadNotebook(app, data || {}), "POST");

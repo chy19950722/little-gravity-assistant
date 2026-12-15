@@ -706,8 +706,16 @@ async function compactContext() {
   for (const button of compactButtons) button.disabled = true;
   try {
     const result = await apiJson("/api/compact-context", { method: "POST", body: "{}" });
+    let copied = false;
+    if (!result.dispatched && result.slashCommand) {
+      try { await navigator.clipboard.writeText(result.slashCommand); copied = true; } catch {}
+    }
     showResult(result.message + "\n" + result.checkpointPath);
-    say(result.dispatched ? "已保存交接记录并请求压缩。" : "已保存交接记录，请手动输入 /compact。");
+    say(result.dispatched
+      ? "✓ 交接快照已保存并新开轻量续接对话。"
+      : copied
+        ? "✓ 交接快照已保存并复制 /compact，到 Antigravity 主框 Ctrl+V 回车即可压缩。"
+        : "✓ 交接快照已保存，请在 Antigravity 主框输入 /compact 压缩。");
   } catch (err) {
     showResult(err.message);
     say(err.message);
